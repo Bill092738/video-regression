@@ -1,0 +1,818 @@
+\documentclass{article}
+
+\usepackage{arxiv}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage[round,authoryear]{natbib}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=small,skip=4pt}
+\graphicspath{{../docs/img/}}
+
+\newcommand{\ssim}{SSIMULACRA2}
+\newcommand{\tier}{tier-only}
+\newcommand{\pos}[1]{\textbf{#1}}
+
+\title{What Can an Uploader Recover?\\Closed-Loop Black-Box Pre-Compensation\\for Platform Video Compression}
+\shorttitle{What Can an Uploader Recover?}
+
+\author{Haoran Zhao\thanks{Code, plans, result tables and figures: \url{https://github.com/Bill092738/video-regression}.}\\
+The Ohio State University\\
+Columbus, OH, USA\\
+\texttt{zhao.4887@osu.edu}}
+
+\date{December 2026\\[2pt]\small Interim report: results on simulated platforms}
+
+\hypersetup{pdftitle={What Can an Uploader Recover? Closed-Loop Black-Box Pre-Compensation for Platform Video Compression},
+  pdfauthor={Haoran Zhao}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Video platforms re-encode every upload with a pipeline the uploader cannot see: the codec, the bit budget and the ingest
+filtering depend on the upload's resolution, content and bitrate. We treat the platform as a black-box channel and
+optimise a pre-compensation applied before upload so that the playback stays close to the source. The pre-compensation
+is either seven interpretable filter parameters found by Bayesian optimisation or a learned residual network trained
+through a differentiable emulator of the platform. All experiments so far run on two simulated platforms with
+three-second 720p clips. About 80\% of the gain on the optimised objective is the known tier trick: an upload at 1440p
+selects a better codec and more bits, and every independent metric confirms it. The filter gain beyond the tier, 2 to 4
+points of the objective, is not confirmed by \ssim{} or XPSNR in any of five seeds; most of it is contrast, saturation
+and grain that the optimised metrics reward. In a pre-registered test on 77 licensed clips in four content classes, the
+learned pre-compensation does not beat class-tuned sharpening on natural low-motion content. On the held-out
+confirmation clips it loses 3.5 \ssim{} points and 0.011 DISTS in all three seeds, while it raises the objective.
+Anchoring its forward pass on the black box closes about 80\% of this gap, which shows that the emulator was exploited,
+and the rest is specialisation to LPIPS, its own training loss. What survives needs no tuning: upload near-lossless at
+the higher tier and add a mild unsharp mask on natural low-motion content, the only setting that beats tier-only on all
+three independent metrics. Uploading at the commonly recommended 16\,Mbps instead costs more than sharpening gains. The
+recipe does not carry over to a platform with less rate headroom, and a validation on 8 to 10 well-chosen clips, about 20
+uploads, decides whether to use it. A per-clip closed-loop correction does not beat sharpening either. The validation
+on real platforms and a viewer study are planned but have not been run.
+\end{abstract}
+
+\keywords{Video compression $\cdot$ Pre-processing $\cdot$ Black-box optimisation $\cdot$ Bayesian optimisation
+$\cdot$ Video quality metrics $\cdot$ Metric hacking}
+
+\section{Introduction}
+
+Anyone who uploads a video to a platform such as YouTube or Bilibili hands it to a transcoding pipeline that is
+undocumented and adaptive. The platform picks a codec, a rate-control mode and a bit budget from a ladder that depends on
+the upload's resolution and bitrate, may filter the video at ingest, and serves the viewer one of several renditions.
+Uploading the best possible master is therefore not the same as delivering the best possible playback. Strong ingest
+denoising, tight rate caps and low-pass filtering remove texture and cause blocking and banding, whatever the quality of
+the upload.
+
+Learned pre-processing in front of a standard codec is well established, and deployed systems report bitrate savings of
+10 to 45\% \citep{bourtsoulatze2020precoding,chadha2021dpp,ma2023rpp}. All of this work runs on the encoder side, with
+a known codec and known settings. The uploader is in a different position. The channel is a black box that cannot be
+differentiated through, it changes its own behaviour with the upload, and every evaluation is a real upload that costs
+minutes to hours. Creators know one lever, uploading at 1440p or 4K to be given a better codec, but this ``tier trick'' is
+folklore, not a measured result.
+
+This report asks how much playback quality an uploader can recover beyond the tier trick with a small budget of uploads,
+and whether that gain holds under metrics the optimiser did not see. We treat the platform as a black-box degradation
+channel $f$ and optimise a pre-compensation $G$ so that the playback $Y = f(G(X))$ is close to the source $X$. Two routes
+are studied: a black-box search over seven interpretable filter parameters $\theta$, and a learned residual network $G$
+trained through a differentiable emulator $E \approx f$ and validated on the black box.
+
+The work went through three stages, each fixed by a written plan before it was run. The first stage (P0) made the
+original demonstration solid with several seeds, independent metrics and ablations. It confirmed the tier gain and did
+not confirm the filter gain. The second stage (P1) narrowed the claim to content classes defined before any training and
+tested, on 77 licensed clips with a held-out confirmation split, whether a learned $G$ beats class-tuned sharpening on
+natural low-motion content. It does not. The follow-up experiments explain why, find that a fixed recipe is as good as
+any tuned one, and measure what a validation on a real platform would cost.
+
+All results so far come from \emph{simulated} platforms. The simulator contains the tier trick by construction, so its
+numbers do not carry over to a real platform. What carries over is the method, the tooling and the pattern of which gains
+survive an independent check. Section~\ref{sec:related} places the work in context, Section~\ref{sec:method} describes the
+simulator, the metrics and the protocol, Section~\ref{sec:results} reports the results, and
+Sections~\ref{sec:discussion} and~\ref{sec:limits} discuss what they mean and where they stop.
+
+\section{Related Work}\label{sec:related}
+
+\paragraph{Learned pre-processing before a codec} Deep Video Precoding \citep{bourtsoulatze2020precoding} places neural
+precoders before AVC, HEVC and VP9 in adaptive streaming and needs no change on the client. Deep Perceptual
+Preprocessing \citep{chadha2021dpp} trains a rate-aware perceptual pre-processor through a virtual codec, and ByteDance's
+RPP \citep{ma2023rpp} runs such a pre-processor in production. \citet{talebi2021preediting} do the same for JPEG. The
+Tri-Dynamic Preprocessing work \citep{zhao2025tdp} reports that a deep pre-processor makes up to 26\% of user-generated
+clips worse and adds content-adaptive control. Our $G$ has the same structure as these systems, but it is run by the
+uploader against an unknown pipeline that includes the ladder decision, ingest filtering, rate control and the served
+rendition.
+
+\paragraph{Training through a non-differentiable channel} SelfC \citep{tian2021selfc} trains with a neural surrogate of
+H.264 and H.265 and uses the real codec at test time, which is what our emulator $E$ does. SCALED
+\citep{pesnel2026scaled} runs the real codec in the forward pass and uses a surrogate only for the gradient, in the
+spirit of straight-through estimators \citep{bengio2013ste}; our real-anchored estimator in Section~\ref{sec:e7} is a
+variant of this idea. Optimising against a learned model drives the input to regions where the model is wrong, a failure
+that offline model-based optimisation addresses with conservative models \citep{trabucco2021coms} and trust regions
+\citep{eriksson2019turbo}.
+
+\paragraph{Metric hacking} Colour and contrast changes raise VMAF \citep{zvezdakova2019hacking}, and tuned
+pre-processing raises VMAF NEG by up to 23.6\% with no subjective gain \citep{siniukov2021hacking}. VMAF NEG remains
+exploitable as a training target \citep{fingscheidt2026vmafneg}. Optimising any single proxy of quality invites this
+kind of failure \citep{manheim2018goodhart}, which is why we always judge with metrics that were not optimised.
+
+\paragraph{Closed loops against real platforms} Robust steganography adapts images to social networks by uploading them
+repeatedly until recompression stops changing them \citep{zhao2019tcm}; this is the methodological precedent for a real
+platform loop. Platforms describe parts of their pipelines, for example how the encode family is chosen per video by its
+expected benefit \citep{meta2021encode}, but not the rules an uploader would need. We found no published system that
+optimises pre-compensation from the uploader's side against the whole adaptive pipeline with a small upload budget.
+
+\section{Method}\label{sec:method}
+
+\subsection{Simulated platforms and clips}
+
+The platform is accessed only through \texttt{process(upload)} $\rightarrow$ \texttt{playback}. Two simulated profiles
+reproduce behaviours that user-generated-content platforms are known to have; their ladders are plausible but invented
+(Table~\ref{tab:platforms}). On \texttt{ugc\_strict}, uploads below 1080p are denoised strongly and encoded with x264 at a
+1200\,kbps cap, 1080p uploads get 1600\,kbps, and uploads of 1440p or more get HEVC at 2000\,kbps after milder
+denoising. On \texttt{ugc\_av1}, uploads of 1440p or more get AV1 without ingest denoising, the rest x264, both capped at
+1800\,kbps. Both serve the viewer a fixed 720p rendition. A third profile, \texttt{ugc\_passthrough}, adds an invented
+rule that serves small H.264 uploads unchanged (Section~\ref{sec:e12}). The upload itself is encoded with x264 at CRF 10,
+which we call near-lossless; its median bitrate is 80 to 140\,Mbps at 1440p. An adapter for real platforms, which runs
+the user's own upload and download commands, is implemented but has not been used.
+
+The first stage used two training clips (\texttt{old\_town\_cross}, \texttt{park\_joy}), two further natural clips and three
+synthetic clips, all three seconds long at 720p. From P1 on, the clip set has 77 three-second segments from 47 sources,
+each with a recorded license: 53 natural segments from media.xiph.org, 14 animation segments, 4 screen recordings
+rendered from this repository's own files, and 6 synthetic clips. Each clip was assigned to one of four classes before any
+training, from ITU-T P.910 spatial and temporal information \citep{itu2023p910}, the fractions of flat and dark area and
+the source type: A, natural with low motion and moderate detail (27 clips); B, natural with dense texture or high motion
+(25); C, natural and flat or dark dominated (1); and D, graphics, text, screen content and animation (24). Each class was
+split by source into training, development and confirmation clips, 50/25/25\%, and the confirmation split was evaluated
+once. Class C received a single clip and is reported but never tested.
+
+\subsection{Pre-compensation}
+
+The parametric pre-compensation $G(X;\theta)$ is an ffmpeg filter chain: temporal denoising, contrast and saturation,
+Lanczos upscaling by $\times1$, $\times1.5$ or $\times2$ (which selects the ladder tier), an unsharp mask on luma with
+amount and kernel size, and temporal luma grain (Table~\ref{tab:theta}). The search uses Optuna \citep{akiba2019optuna}
+with Gaussian-process Bayesian optimisation (GP-BO), multivariate TPE \citep{bergstra2011tpe}, CMA-ES
+\citep{hansen2016cma} and random search; the first trial is always the naive upload. A sharpening-only $\theta$ freezes
+every knob except the unsharp amount and size, with the upload fixed at $\times2$.
+
+The learned pre-compensation is a residual U-Net \citep{ronneberger2015unet} $G$ that adds a bounded per-pixel residual
+to the $\times2$ upload. It is trained through a residual U-Net emulator $E$, which is itself fitted on pairs of uploads and
+playbacks collected from the black box (six random filter variants per training clip). $G$ minimises a perceptual loss
+of $E(G(X))$ against $X$ plus an L1 term, and a trust region penalises $|G(X)-X|$ and caps the residual at 0.06. Every $G$
+is then validated on the black box itself. Optional later rounds add $G$'s own real pairs to the emulator's data.
+
+\subsection{Objective and independent judges}
+
+Every playback is rescaled to the source resolution and compared with the source. The optimised objective is
+$\text{composite} = \text{VMAF NEG} - 40\cdot\text{LPIPS} - 2\cdot\text{CAMBI}$ \citep{li2016vmaf,zhang2018lpips,tandon2021cambi},
+where VMAF NEG is the variant meant to resist enhancement. Three metrics are never optimised and serve as judges:
+\ssim{} \citep{sneyers2022ssimulacra2}, DISTS \citep{ding2022dists} and luma XPSNR \citep{helmrich2020xpsnr}. \ssim{}
+and DISTS are computed on every third frame. Throughout the report a gain is signed so that a positive value is better,
+also for LPIPS and DISTS, where lower raw values are better. A gain counts only if the judges agree with it.
+
+\subsection{Protocol and statistics}
+
+Each stage and each follow-up experiment was written down as a plan before it was run, with its hypotheses, conditions,
+clips and decision rules (\texttt{docs/P0-plan.md} to \texttt{docs/E24-plan.md}). Where a rule was changed after a smoke
+test, the amendment was committed before the run. In P0, a configuration beats another only if the difference of the means
+exceeds both standard deviations over seeds, and a filter gain over \tier{} is confirmed only if it keeps its sign on at
+least two of the three judges. From P1 on, all comparisons are paired by clip, a clip's value is the mean over the seeds
+of a learned $G$, and 95\% confidence intervals come from a percentile bootstrap over clips with 10,000 resamples
+\citep{efron1993bootstrap}.
+
+The confirmatory hypothesis of P1, H1, states that on class A the learned $G$ beats the class-tuned sharpening-only
+$\theta$. It is confirmed only if, on the seven confirmation clips, at least two judges have an interval above zero, the
+mean \ssim{} gain is not negative, and the sign holds in at least two of three seeds. The content gate, which chooses per
+class between $G$, sharpening and \tier{}, is accepted only if no tested class is below \tier{} on \ssim{} or XPSNR.
+The follow-up experiments use rules of the same kind, given with their results. The code, the plans and the experiment runs were
+prepared with an AI coding agent (Claude Code, Claude Opus 5.5), and all results were checked by the author. The record of this use is given
+in \texttt{report/AI\_Usage\_Record.md}.
+
+\section{Results}\label{sec:results}
+
+\subsection{The closed loop works, and GP-BO is the most reliable search}\label{sec:e1}
+
+On \texttt{ugc\_strict}, with 40 trials on the two training clips, every sampler improves the composite from 29.45 for the
+naive upload to between 40 and 44 (Figure~\ref{fig:convergence}). Over five seeds GP-BO ends at $43.79 \pm 0.02$, TPE at
+$43.43 \pm 0.35$, random search at $42.82 \pm 0.51$ and CMA-ES at $40.71 \pm 3.82$. By the rule above, GP-BO beats TPE and
+random search, and TPE beats random search. CMA-ES is unreliable at this budget: on two of five seeds it never left the
+$\times1.5$ tier, because with a population of eight, 40 trials are only five generations.
+
+The objective is reproducible but the optimum is not. All five GP-BO runs choose the $\times2$ tier and 4 to 6\% more
+contrast and reach 43.77 to 43.80, but grain ranges from 0 to 15 and the unsharp amount from 0.42 to 1.23. The objective is
+flat along these knobs, so no single grain or sharpening setting is ``the'' optimum. Each trial is one full cycle of
+filtering, upload, transcode and measurement, 15 to 40\,s per clip in the simulator.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.62\linewidth]{p0/convergence.png}
+  \caption{Best composite so far per sampler on \texttt{ugc\_strict}, mean $\pm$ standard deviation over five seeds,
+  two training clips. Trial 0 is the naive upload. One trial is one upload, transcode and measurement.}
+  \label{fig:convergence}
+\end{figure}
+
+\subsection{Most of the gain is the tier trick, and the filter gain is metric hacking}\label{sec:p0}
+
+Comparing the naive upload, an upload that is only upscaled by $\times2$ (\tier{}) and the best $\theta$ separates the gain
+of the ladder from the gain of the filters (Table~\ref{tab:p0}). The tier gain is large, 12.3 composite points on the
+natural clips, and every judge agrees on every clip; \ssim{} rises by 23. It is the known creator trick, and the
+simulator contains it by construction, so it is a sanity check rather than a finding. The filters add a further 2 to 4
+composite points on natural footage, including two clips that were not used in the search. The judges do not confirm
+this gain. \ssim{} and XPSNR are lower than with \tier{} on every natural clip, and DISTS is flat. The same holds in all
+five GP-BO seeds, with zero or one judge in favour.
+
+Two ablations locate the problem. With contrast and saturation frozen (E3), the search also drops the grain and keeps 72\%
+of the composite gain with sharpening alone; this version passes two of three judges, DISTS and XPSNR. At the native
+$\times1$ tier, a filter-only search (E5) finds the same 3-point composite gain, almost entirely from 11\% more contrast,
+and no judge agrees. A Goodhart matrix (E4), in which each of four objectives is optimised and judged by all metrics,
+shows that every objective lowers at least one metric it did not optimise (Figure~\ref{fig:goodhart}). Optimising LPIPS
+alone is the clearest case: it pushes saturation, sharpening and grain to their limits and costs 14.9 \ssim{} points. The
+optimum found on \texttt{ugc\_strict}, with more contrast, more saturation, sharpening and grain, is close to the
+published attacks on VMAF and VMAF NEG \citep{zvezdakova2019hacking,siniukov2021hacking}.
+
+The same $\theta$ costs 11.6 composite points on a synthetic clip of graphics and text, so a pre-compensation has to
+depend on content. On \texttt{ugc\_av1} the best $\theta$ uses no grain and stronger sharpening; it passes the judges on
+average, but one clip carries the result. The first learned $G$ beats \tier{} on DISTS and XPSNR, but \ssim{} is lower on
+every clip, and without a trust region the same $G$ moved pixels by 18 to 32 levels and real quality collapsed (composite
+60.4 to 39.0 on \texttt{old\_town\_cross}), the classic exploitation of a learned simulator.
+
+\begin{table}[t]
+  \centering\small
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    & \multicolumn{3}{c}{optimised} & \multicolumn{3}{c}{judges} \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-7}
+    Configuration & composite & VMAF NEG & LPIPS & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    Tier gain (\tier{} $-$ naive)          & +12.27 & +9.50 & +0.066 & +23.02 & +0.0267 & +1.54 \\
+    Full $\theta$, GP-BO (E2)              & +3.03 & +1.87 & +0.028 & $-$2.23 & +0.0003 & $-$0.75 \\
+    Contrast and saturation frozen (E3)    & +2.18 & +1.03 & +0.028 & $-$1.74 & +0.0035 & +0.52 \\
+    Native tier, filters only (E5)         & +3.02 & +2.49 & +0.010 & $-$2.48 & $-$0.0023 & $-$2.13 \\
+    Learned $G$, round 0 (E2)              & +2.55 & $-$1.03 & +0.083 & $-$5.17 & +0.0101 & +1.24 \\
+    \midrule
+    Full $\theta$ on \texttt{ugc\_av1} (E2) & +4.94 & +3.13 & +0.044 & +1.90 & +0.0071 & +0.21 \\
+    \bottomrule
+  \end{tabular}
+  \caption{P0 on \texttt{ugc\_strict} unless stated: gain over \tier{} (first row: over the naive upload), mean over the
+  four natural clips, seed 0; positive is better for every metric. E5 is measured against the naive upload at $\times1$.
+  By the two-of-three rule, row 2 is not confirmed (also in the four other GP-BO seeds), rows 3 and 5 pass on DISTS and
+  XPSNR, and row 4 fails on all three judges.}
+  \label{tab:p0}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.9\linewidth]{p0/goodhart_matrix.png}
+  \caption{Goodhart matrix (E4): rows are the objective optimised by GP-BO (40 trials), cells the gain of the best
+  $\theta$ over \tier{} on the natural clips. Every objective lowers at least one metric it did not optimise.}
+  \label{fig:goodhart}
+\end{figure}
+
+\subsection{A learned pre-compensation does not beat sharpening on any content class (H1)}\label{sec:p1}
+
+After P0 the only filter that survived two judges was plain sharpening, so P1 asked a narrower question: is there a
+content class, fixed in advance, on which a learned $G$ beats sharpening tuned for that class? The baselines on the
+training and development clips set the bar (E20, Table~\ref{tab:e20}). On class A the class-tuned sharpening-only $\theta$
+(unsharp 1.06, $5\times5$) beats \tier{} on DISTS and XPSNR and leaves \ssim{} unchanged. On class B, sharpening lowers
+\ssim{} by 2.1, because the ingest denoiser and rate cap leave little that pre-emphasis can restore. On class D, mild
+sharpening alone does not hurt; the damage to graphics in P0 came from the grain and colour boost.
+
+The loss of $G$ was chosen on the development clips by a fixed rule (E21), which selected LPIPS. Among a global $G$ trained
+on all 26 natural training clips and specialists for classes A and B, the global $G$ was best on class A (E22), but no $G$
+beat the class-tuned $\theta$ in any class on the development clips, and every $G$ lowered \ssim{} in every class and
+every seed. The decisions for the confirmation run were then written and committed: the global $G$ for class A, and a gate
+that uses the class-tuned $\theta$ on A and \tier{} on B, C and D.
+
+On the confirmation split, evaluated once, H1 is not confirmed (Table~\ref{tab:e23}, Figure~\ref{fig:e23}). Against the
+class-tuned $\theta$ on the seven class A clips, $G$ loses 3.52 [$-$4.26, $-$2.89] \ssim{} points and 0.0112
+[$-$0.0139, $-$0.0086] DISTS, both in all three seeds, and ties on XPSNR. It still raises the composite by 6.0 over
+\tier{}, against 2.1 for the $\theta$, so its gain lies in LPIPS, the metric it was trained on. On class B, $G$ does not
+beat sharpening either (H2, supported), and on class D it damages graphics and animation on every judge, while mild
+sharpening does not (H3, supported for D, not testable for C). The gate is accepted: no tested class is below \tier{} on
+\ssim{} or XPSNR. On this black box, the gain an uploader can get beyond the tier trick comes from simple sharpening on
+natural low-motion content, not from a learned $G$.
+
+\begin{table}[t]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrrr}
+    \toprule
+    Class & Configuration & composite & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    A (7) & class-tuned $\theta$ & \pos{+2.06} [+1.39, +2.75] & +0.11 [$-$0.89, +0.97] & \pos{+0.0023} [+0.0005, +0.0040] & \pos{+0.32} [+0.24, +0.40] \\
+    A (7) & learned $G$ & \pos{+5.99} [+1.30, +11.15] & \pos{$-$3.41} [$-$4.31, $-$2.52] & \pos{$-$0.0090} [$-$0.0110, $-$0.0070] & \pos{+0.33} [+0.24, +0.42] \\
+    A (7) & $G$ $-$ class-tuned $\theta$ & +3.92 [$-$0.59, +9.08] & \pos{$-$3.52} [$-$4.26, $-$2.89] & \pos{$-$0.0112} [$-$0.0139, $-$0.0086] & +0.01 [$-$0.07, +0.10] \\
+    \midrule
+    B (6) & class-tuned $\theta$ & +0.52 [$-$0.09, +1.12] & \pos{$-$3.86} [$-$4.82, $-$2.79] & $-$0.0020 [$-$0.0053, +0.0011] & \pos{+0.28} [+0.13, +0.46] \\
+    B (6) & learned $G$ & $-$0.84 [$-$1.74, +0.10] & \pos{$-$5.46} [$-$6.78, $-$3.99] & $-$0.0043 [$-$0.0096, +0.0015] & \pos{+0.37} [+0.19, +0.55] \\
+    \midrule
+    D (6) & class-tuned $\theta$ & \pos{+0.89} [+0.27, +1.50] & +0.26 [$-$2.31, +3.78] & +0.0024 [$-$0.0008, +0.0062] & \pos{+0.55} [+0.29, +0.87] \\
+    D (6) & learned $G$ & +1.27 [$-$0.78, +4.07] & \pos{$-$5.55} [$-$8.86, $-$2.99] & \pos{$-$0.0601} [$-$0.1329, $-$0.0060] & $-$1.83 [$-$5.62, +0.10] \\
+    \bottomrule
+  \end{tabular}
+  \caption{P1 confirmation split (E23), gain over \tier{} unless stated, mean [95\% bootstrap CI over clips]; $G$ is the
+  mean over three seeds per clip. Bold: the interval excludes zero. The H1 test is the third row.}
+  \label{tab:e23}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{p1/e23_confirm.png}
+  \caption{P1 confirmation split: gain over \tier{} on the three judges per class, with 95\% intervals over clips. Class C
+  has no confirmation clip.}
+  \label{fig:e23}
+\end{figure}
+
+\subsection{Why the learned pre-compensation loses: the emulator, then the metric}\label{sec:e7}
+
+A first diagnostic rules out a shortage of data. On its own training clips, $G$ loses to the class-tuned $\theta$ by more
+than on unseen clips: the specialist for class A loses 10.2 \ssim{} points on its training clips against 7.8 on the
+development clips, and it even loses on LPIPS, its own loss, once measured on the black box. This is the opposite of
+overfitting. The emulator matches the real playback of $G$'s outputs at 31 to 36\,dB PSNR on these clips, yet the gain it
+predicts does not survive the real channel.
+
+E7 replaces the emulator's forward value with the real one. Training runs in phases; at the start of each, every training
+clip is uploaded once with the current $G_k$, and the loss uses $E(G(X)) + \mathrm{sg}(y_{\text{real}} - E(G_k(X)))$,
+where sg stops the gradient, so the forward value is real and only the gradient comes from the emulator. With six anchors,
+this closes about 80\% of the \ssim{} deficit of the P1 $G$ on class A, from $-$4.28 to $-$0.84 against $\theta$
+(Table~\ref{tab:e7}, Figure~\ref{fig:e7}); paired against the P1 $G$ it gains 3.44 [2.64, 4.18] \ssim{} points and 0.0120
+DISTS, which meets the pre-registered rule for ``helps''. It is the first $G$ that beats \tier{} on DISTS on both natural
+classes. It still does not beat $\theta$: it gives up the XPSNR that sharpening buys and stays below on \ssim{}. With a
+single anchor the improvement is about half as large.
+
+E9 starts $G$ from the tuned sharpening: the class A $\theta$ is moved into the channel, so that $G$ at identity
+reproduces $\theta$'s output, and $G$ is trained with the E7 estimator. By the pre-registered rule it ``does not add''. It
+improves LPIPS by 0.022 and the composite by 1.6 over $\theta$, and pays 2.24 [$-$2.57, $-$1.97] \ssim{} points, with no
+seed positive, also on its training clips ($-$3.95). With the emulator gap closed and $\theta$ as its starting point, $G$
+still trades the judges for its training loss. The learned route also costs 300 to 500 black-box calls (156 emulator pairs
+plus 156 anchors per seed and 45 validation uploads), against 195 for the class-tuned $\theta$; on a real platform each
+call is an upload. With this result the learned-$G$ line was closed: its loss is explained first by emulator exploitation
+and second by metric specialisation.
+
+\begin{table}[t]
+  \centering\small
+  \begin{tabular}{lrrrrr}
+    \toprule
+    Configuration & composite & LPIPS & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    P1 global $G$ (emulator forward) & +0.46 & +0.0146 & \pos{$-$4.28} [$-$5.21, $-$3.24] & \pos{$-$0.0072} & +0.10 \\
+    E7a: 6 real anchors & $-$0.38 & +0.0076 & \pos{$-$0.84} [$-$1.39, $-$0.25] & \pos{+0.0048} & \pos{$-$0.50} \\
+    E7b: 1 real anchor & $-$0.90 & $-$0.0043 & \pos{$-$2.13} [$-$2.91, $-$1.32] & \pos{$-$0.0095} & \pos{$-$1.02} \\
+    E9: $G$ on top of $\theta_A$, 6 anchors & +1.61 & \pos{+0.0220} & \pos{$-$2.24} [$-$2.57, $-$1.97] & +0.0014 & $-$0.19 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Learned $G$ minus the class-tuned sharpening-only $\theta$ on the seven class A development clips, mean over
+  clips of the three-seed mean. Bold: the 95\% interval excludes zero (intervals in Appendix~\ref{app:results}). No $G$
+  beats $\theta$ on the judges.}
+  \label{tab:e7}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{e7/e7_dev.png}
+  \caption{E7: learned $G$ minus the class-tuned sharpening-only $\theta$ on the development clips per class, with 95\%
+  intervals. Anchoring the forward value on the black box removes most of the \ssim{} deficit on class A, but no variant
+  beats $\theta$, and every $G$ damages class D.}
+  \label{fig:e7}
+\end{figure}
+
+\subsection{A fixed recipe is enough, and the upload bitrate matters more}\label{sec:e11}
+
+E11 replaces tuning by fixed creator recipes, run untuned on all 77 clips (Table~\ref{tab:e11}, Figure~\ref{fig:e11}).
+Tuning adds nothing over ffmpeg's default unsharp ($5\times5$, amount 1.0) in any class; on class A the tuned $\theta$ is
+better on only one judge, DISTS, by 0.0005, which is unsurprising since GP-BO with 195 black-box calls rediscovered the default
+(1.06, $5\times5$). A milder unsharp ($5\times5$, 0.5) is the only configuration in this work that beats \tier{} on all
+three judges in class A: \ssim{} +0.44 [+0.08, +0.76], DISTS +0.0022 and XPSNR +0.28, every interval above zero. It does
+the same on class D and still costs \ssim{} on class B. A gate with this recipe on class A and \tier{} elsewhere passes
+P1's acceptance criteria and is equal within noise to the P1 gate, so the practical recipe needs no tuning uploads.
+
+The upload bitrate matters more than any filter. Uploading at 16\,Mbps, the rate commonly recommended for 1440p, instead
+of near-lossless costs 1.9 \ssim{} points on class A, 1.4 on B and 0.6 on D, with every judge worse, which is more than the
+best sharpening gains. The mild recipe at 16\,Mbps is below plain near-lossless \tier{} on class A. In the simulator the
+platform re-encodes whatever it receives, so upload quality carries straight through; whether a real platform accepts and
+uses an upload of 80 to 140\,Mbps remains to be checked.
+
+\begin{table}[t]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrr}
+    \toprule
+    Class & Recipe (all at $\times2$) & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    A (27) & default unsharp $5\times5$, 1.0 & +0.07 [$-$0.66, +0.68] & \pos{+0.0029} [+0.0016, +0.0045] & \pos{+0.47} [+0.37, +0.59] \\
+    A (27) & mild unsharp $5\times5$, 0.5 & \pos{+0.44} [+0.08, +0.76] & \pos{+0.0022} [+0.0013, +0.0031] & \pos{+0.28} [+0.22, +0.34] \\
+    A (27) & \tier{} at 16\,Mbps & \pos{$-$1.91} [$-$2.23, $-$1.61] & \pos{$-$0.0055} [$-$0.0066, $-$0.0044] & \pos{$-$0.23} [$-$0.27, $-$0.19] \\
+    \midrule
+    B (25) & default unsharp $5\times5$, 1.0 & \pos{$-$2.97} [$-$3.93, $-$2.00] & $-$0.0011 [$-$0.0029, +0.0005] & \pos{+0.36} [+0.30, +0.42] \\
+    B (25) & mild unsharp $5\times5$, 0.5 & \pos{$-$1.22} [$-$1.79, $-$0.65] & +0.0003 [$-$0.0006, +0.0011] & \pos{+0.25} [+0.19, +0.33] \\
+    B (25) & \tier{} at 16\,Mbps & \pos{$-$1.41} [$-$1.71, $-$1.11] & \pos{$-$0.0065} [$-$0.0083, $-$0.0049] & \pos{$-$0.26} [$-$0.31, $-$0.21] \\
+    \midrule
+    D (24) & default unsharp $5\times5$, 1.0 & +0.83 [$-$0.66, +2.35] & \pos{+0.0023} [+0.0005, +0.0040] & \pos{+0.48} [+0.35, +0.61] \\
+    D (24) & mild unsharp $5\times5$, 0.5 & \pos{+1.33} [+0.39, +2.50] & \pos{+0.0019} [+0.0011, +0.0028] & \pos{+0.37} [+0.27, +0.48] \\
+    D (24) & \tier{} at 16\,Mbps & \pos{$-$0.62} [$-$1.11, $-$0.14] & \pos{$-$0.0020} [$-$0.0030, $-$0.0011] & \pos{$-$0.10} [$-$0.17, $-$0.05] \\
+    \bottomrule
+  \end{tabular}
+  \caption{E11 on \texttt{ugc\_strict}: fixed recipes against near-lossless \tier{} (CRF 10) on every clip of each class,
+  mean [95\% CI over clips]. Bold: the interval excludes zero.}
+  \label{tab:e11}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{e11/e11.png}
+  \caption{E11: creator recipes against near-lossless \tier{} on all tested clips, with 95\% intervals.}
+  \label{fig:e11}
+\end{figure}
+
+\subsection{The recipe depends on the platform's rate headroom}\label{sec:e14}
+
+On \texttt{ugc\_av1}, which serves AV1 at 1440p with no ingest denoising and an 1800\,kbps cap, the P1 gate does not
+transfer (E14, exploratory; Table~\ref{tab:e14} in Appendix~\ref{app:results}). On the class A confirmation clips,
+sharpening is on average below \tier{} on \ssim{}, by 1.2 with the transferred $\theta$ and by 2.0 with a $\theta$ tuned
+on \texttt{ugc\_av1}, which breaks the gate's criterion; XPSNR still improves by about 0.2. Per clip, the transferred
+$\theta$ is roughly neutral on most class A clips but fails badly on the two where AV1 \tier{} is already starved of rate:
+$-$25.0 on \texttt{controlled\_burn\_10} and $-$6.7 on \texttt{tractor\_0}. Under the cap, the added high-frequency energy
+costs more bits than it restores. Tuning on the objective does not help: the native $\theta$ is stronger (unsharp 2.0,
+$3\times3$) and worse than the transferred one on every judge. In the other direction, the $\theta$ tuned on
+\texttt{ugc\_av1} keeps nearly all of the native gain on \texttt{ugc\_strict}. The asymmetry therefore comes from the
+rate headroom of the target platform, not from where $\theta$ was tuned. P0's full $\theta$, with contrast, saturation
+and grain, lowers \ssim{} by 1.6 to 10.5 and XPSNR by 0.5 to 7.6 on every platform and class, native or moved, while the
+composite stays positive in most cells, which extends P0's finding of metric hacking to 66 more clips.
+
+\subsection{About twenty uploads decide whether to use the recipe}\label{sec:e10}
+
+Since tuning adds nothing, a real platform needs only a validation: whether to switch the recipe on. E10 measures how
+many clips this takes, using the rule ``switch it on if its mean gain over \tier{} on the validation clips is not negative
+on both \ssim{} and XPSNR'' and taking that rule on all of a class's clips as the truth. Drawing 10,000 random subsets per
+size on both platforms gives the error rates in Figure~\ref{fig:e10}. The two platforms disagree on class A, which is why a
+validation is needed: mild sharpening is on for class A on \texttt{ugc\_strict} (+0.44 \ssim{}) and off on
+\texttt{ugc\_av1} ($-$0.61), while class D is on and class B off for both. Clear effects need few clips, two or three when
+sharpening clearly hurts and six to eight when it clearly helps. Harm that is concentrated on a few clips needs many: with
+random clips, the error on \texttt{ugc\_av1} class A is still 22\% at ten clips. Choosing half the clips from the class's
+top third by spatial information, which is known before any upload, brings the default recipe below 10\% error at ten
+clips. For a real platform we therefore recommend validating on class A only, with 8 to 10 clips chosen this way, each
+uploaded as \tier{} and with the recipe: 16 to 20 uploads per platform. A wrong ``off'' costs at most the small gain of
+about 0.4 \ssim{}, while a wrong ``on'' can cost a clip 25 points, so \tier{} should be kept unless the gain is clearly
+positive.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{e10/e10.png}
+  \caption{E10: probability that a validation on $n$ clips makes the wrong decision about switching on mild sharpening,
+  over 10,000 subsets per size, with random clips or half of them chosen from the most detailed third (``hard-half'').}
+  \label{fig:e10}
+\end{figure}
+
+\subsection{A passthrough rule below a bitrate cap}\label{sec:e12}
+
+Creators report that some platforms do not re-encode uploads below a bitrate limit. E12 adds such a rule to the simulator
+(\texttt{ugc\_passthrough}: H.264 uploads of at most 720p and 2000\,kbps are served unchanged; the cap is invented) and
+makes the upload bitrate part of $\theta$. The cliff is real: at $\times1$, an upload at 1900\,kbps that is served
+unchanged beats one at 2500\,kbps that is re-encoded by 12.3 [6.6, 16.5] \ssim{} points on class A. But the passthrough
+route is still worse than the normal 1440p route, by 6.4 \ssim{} points on class A (interval spanning zero) and 26 on
+class B, because the 1440p HEVC tier after mild denoising beats a 720p x264 upload at the same rate. GP-BO therefore
+correctly converges on $\times2$, unsharp about 1.0 and the highest upload bitrate in both seeds. It sampled the
+passthrough region in only zero or one of 30 trials, so E12 cannot show that the search would find the rule if passthrough
+paid off. For a real platform, one probe pair, the same clip at 1.9 and 2.5\,Mbps at 720p, tells whether such a rule
+exists.
+
+\subsection{Per-clip closed-loop feedback does not beat sharpening}\label{sec:e24}
+
+The last experiment removes the emulator altogether. Each clip is uploaded once, half of the measured luma error is added
+back to the source, $u = X + \alpha\,\mathrm{luma}(X - Y)$ with $\alpha = 0.5$, and the result is uploaded again; the
+forward value is always the black box's own output, so there is nothing to exploit. On class A, feedback beats the mild
+recipe on \ssim{} (+0.71 [+0.05, +1.36]) and DISTS (+0.0049) but loses on XPSNR ($-$0.31 [$-$0.46, $-$0.15]), and feedback
+on top of the mild recipe is better on DISTS and worse on XPSNR with \ssim{} unchanged (Table~\ref{tab:e24}). The
+pre-registered rule, which allows no judge below zero, is met by neither, so H1 is not confirmed. The feedback conditions
+also spend more of the platform's bits, with a median playback bitrate 28 to 36\% above \tier{} on class A against 7 to
+14\% for the recipes. Split by rate headroom (H2, confirmed), feedback is worse than \tier{} on \ssim{} on the 22 natural
+clips whose \tier{} playback already uses at least 90\% of the cap ($-$4.18 and $-$7.01) and better on the 30 clips with
+headroom. The capped group is mostly class B (17 of 22 clips), so headroom and class are not separated here. A
+fidelity-driven per-clip correction thus moves the judges in different directions, spends more bits, and hurts where the
+rate cap binds.
+
+\begin{table}[t]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrr}
+    \toprule
+    Group & Comparison & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    A (27) & feedback $-$ mild unsharp & \pos{+0.71} [+0.05, +1.36] & \pos{+0.0049} [+0.0030, +0.0067] & \pos{$-$0.31} [$-$0.46, $-$0.15] \\
+    A (27) & mild unsharp + feedback $-$ mild unsharp & $-$0.06 [$-$1.02, +0.86] & \pos{+0.0050} [+0.0029, +0.0070] & \pos{$-$0.24} [$-$0.42, $-$0.04] \\
+    A (27) & feedback $-$ default unsharp & \pos{+1.08} [+0.63, +1.53] & \pos{+0.0041} [+0.0026, +0.0054] & \pos{$-$0.50} [$-$0.62, $-$0.38] \\
+    \midrule
+    capped (22) & feedback $-$ \tier{} & \pos{$-$4.18} [$-$4.72, $-$3.61] & $-$0.0028 [$-$0.0056, +0.0002] & \pos{+0.15} [+0.01, +0.25] \\
+    headroom (30) & feedback $-$ \tier{} & \pos{+1.76} [+1.22, +2.32] & \pos{+0.0077} [+0.0055, +0.0099] & $-$0.11 [$-$0.29, +0.07] \\
+    \bottomrule
+  \end{tabular}
+  \caption{E24 on \texttt{ugc\_strict}, feedback with $\alpha = 0.5$ (two uploads per clip). Top: H1 on class A against the
+  two recipes. Bottom: H2 on the natural clips of classes A and B, split by whether \tier{} playback uses at least 90\% of
+  the rate cap. Bold: the 95\% interval excludes zero.}
+  \label{tab:e24}
+\end{table}
+
+\section{Discussion}\label{sec:discussion}
+
+The main finding is negative and consistent across every experiment: on these black boxes, what an uploader can gain
+beyond the tier trick is small, and it comes from mild sharpening of natural low-motion content. Every larger gain on the
+optimised objective, from contrast and saturation, from grain, from a learned network or from per-clip feedback, was
+either not confirmed by the independent judges or bought with a loss on one of them. The judges themselves disagree in
+places, for example the learned $G$ after E7 is better than sharpening on DISTS and worse on XPSNR, so the claim that
+survives is the one on which all three agree.
+
+The reason the learned pre-compensation fails is informative beyond this project. Its first failure is the familiar
+exploitation of a learned simulator \citep{trabucco2021coms}: the emulator is accurate in pixels, at 31 to 36\,dB, and still
+wrong about the direction that improves quality, which is exactly the quantity the generator follows. Anchoring the
+forward value on the real channel removes most of this. The second failure remains when the channel is real: a network
+trained on one perceptual metric finds changes that this metric rewards and the others do not. Learned pre-processing
+systems that report gains on the metric they were trained on, or on a close relative of it, should be read with this in
+mind. The cost matters as well. The learned route needs 300 to 500 black-box calls, which is far beyond what an uploader
+can spend on a real platform, while the recipe needs none for tuning and about 20 for validation.
+
+The results also show where the platform's behaviour enters. The tier trick dominates because the ladder is keyed to the
+upload's resolution, and the upload bitrate matters because the platform re-encodes whatever it receives. Sharpening helps
+only where the rate cap leaves headroom: the same mild unsharp helps on \texttt{ugc\_strict} and harms rate-starved clips
+on \texttt{ugc\_av1}, and per-clip feedback follows the same split. A safe gate on a real platform therefore needs a
+measure of rate headroom as well as content features, and it needs to be checked on that platform. The simulator cannot
+say whether real platforms behave like either profile; it can say which measurements decide it and how many uploads they
+cost.
+
+\section{Limitations and Future Work}\label{sec:limits}
+
+The most important limitation is that every result comes from simulated platforms. The ladders, caps and filters are
+plausible but invented, and the tier gain holds in the simulator by construction. Real platforms add behaviours the
+simulator lacks: several renditions served to different viewers, AV1 film-grain synthesis \citep{norkin2018grain}, a
+delayed switch to better codecs for popular videos, and non-deterministic re-encoding. The validation protocol for a real
+platform is written down (23 private uploads of unrestricted clips per platform, \texttt{docs/E15-protocol.md}) but has not
+been run.
+
+No result here rests on human judgement. The independent metrics disagree in places, and the small gains of sharpening,
+0.3 to 0.5 \ssim{} points, may be below what viewers notice. A paired-comparison study with 5 to 10 viewers, which
+includes a positive control at 16\,Mbps, is planned (\texttt{docs/E17-plan.md}) but not run.
+
+The content is narrow. The clips are three seconds long, class C has a single clip and is untested, and the confirmation
+split has only six or seven clips per class, so its intervals are wide. Several P0 configurations have one seed, the GP
+sampler of Optuna is not deterministic even at a fixed seed, and the learned $G$ has three or four seeds per configuration.
+The learned route was tested with one architecture and one family of trust regions; an ensemble or conservative emulator
+was planned but not pursued once the learned line was closed. The uploader's own encoder is x264 at the veryfast preset,
+which favours the near-lossless upload over a slower encode at the same rate.
+
+The next steps follow from these limits: run the validation protocol on one or two real platforms with private uploads of
+the uploader's own or unrestricted content, run the viewer study, and extend the clip set to longer and darker content to
+test class C.
+
+\section{Conclusion}
+
+On two simulated platforms, closed-loop black-box pre-compensation finds the tier trick quickly and reliably, but little
+beyond it survives metrics it did not optimise. A learned pre-compensation loses to class-tuned sharpening on every
+content class, first because it exploits its emulator and then because it specialises to its own training metric. What an
+uploader can use is a fixed recipe: upload near-lossless at the higher tier, sharpen mildly only natural low-motion
+content, and validate this on each platform with about 20 uploads, because the benefit depends on the platform's rate
+headroom.
+
+\section*{Reproducibility}
+
+Every experiment runs on one machine with a 6-core CPU and an 8\,GB RTX 4060 GPU, against simulated platforms built from
+ffmpeg with x264, x265, SVT-AV1 and libvmaf. Clips are fetched from their hosts by the code and are not redistributed.
+The code, the pre-registered plans, the frozen clip manifest, features, classes and splits (\texttt{docs/p1/}) and the
+result figures are available at \url{https://github.com/Bill092738/video-regression}. Every table in this report is
+generated by the scripts in \texttt{scripts/} from the cached run outputs, and \texttt{scripts/reproduce\_tables.sh}
+regenerates all of them without platform calls and checks them against \texttt{PROGRESS.md}. The run outputs themselves
+(\texttt{runs/}) are not in the repository.
+
+\section*{Declaration of Generative AI}
+
+During this work, the author used Claude Opus 5.5 (Anthropic) through Claude Code to write and change code, to automate
+experiment runs and data collection, to draft the experiment plans and progress notes, and to draft this report from the
+recorded results. Claude Fable 5.2 was used for the E24 plan and code (one commit). A record
+of this use is given in \texttt{report/AI\_Usage\_Record.md} in the project repository
+(\url{https://github.com/Bill092738/video-regression}). The author reviewed all AI output and takes full responsibility
+for the content of this report.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+
+\section{Experimental Setup}\label{app:setup}
+
+\paragraph{Platforms} Table~\ref{tab:platforms} gives the simulated ladders. The tier is chosen by the upload height.
+Ingest denoising is ffmpeg's \texttt{hqdn3d}, scaling to the served 720p rendition is bicubic, and rate control is
+capped CRF with a buffer equal to the cap. \texttt{ugc\_passthrough} equals \texttt{ugc\_strict} plus the rule that an
+H.264 upload of at most 720p and at most 2000\,kbps average is served as uploaded.
+
+\begin{table}[h]
+  \centering\small
+  \begin{tabular}{llllrl}
+    \toprule
+    Profile & Upload height & Codec & CRF (preset) & Cap (kbps) & Ingest denoise \\
+    \midrule
+    \texttt{ugc\_strict} & $\geq$1440 & x265 & 26 (fast) & 2000 & \texttt{hqdn3d=1.5:1.5:4:4} \\
+    & $\geq$1080 & x264 & 25 & 1600 & \texttt{hqdn3d=2:2:6:6} \\
+    & below & x264 & 27 & 1200 & \texttt{hqdn3d=3:3:8:8} \\
+    \midrule
+    \texttt{ugc\_av1} & $\geq$1440 & SVT-AV1 & 36 (preset 10) & 1800 & none \\
+    & below & x264 & 24 & 1800 & \texttt{hqdn3d=1:1:3:3} \\
+    \bottomrule
+  \end{tabular}
+  \caption{Simulated platform ladders. Every profile serves a fixed 720p rendition.}
+  \label{tab:platforms}
+\end{table}
+
+\paragraph{Parametric pre-compensation} Table~\ref{tab:theta} lists the search space. The chain is applied in the order
+denoise, contrast and saturation, upscale, unsharp, grain, and the result is uploaded as x264 veryfast at CRF 10 in
+4:2:0, or at a fixed bitrate where stated. The upscale is snapped to $\{1, 1.5, 2\}$ and the unsharp radius to an integer,
+so every sampler searches the same continuous box.
+
+\begin{table}[h]
+  \centering\small
+  \begin{tabular}{llll}
+    \toprule
+    Knob & Range & Identity & Filter \\
+    \midrule
+    denoise & 0 to 6 & 0 & \texttt{hqdn3d} \\
+    contrast & 0.90 to 1.15 & 1 & \texttt{eq} \\
+    saturation & 0.85 to 1.25 & 1 & \texttt{eq} \\
+    upscale & 1 to 2, snapped to 1, 1.5, 2 & 1 & Lanczos \texttt{scale} \\
+    sharpen (amount) & 0 to 2 & 0 & \texttt{unsharp}, luma only \\
+    sharpen radius & 1 to 3, kernel 3, 5 or 7 & 1 & \texttt{unsharp} \\
+    grain & 0 to 15 & 0 & \texttt{noise}, temporal, luma \\
+    \bottomrule
+  \end{tabular}
+  \caption{Search space of $\theta$.}
+  \label{tab:theta}
+\end{table}
+
+\paragraph{Learned pre-compensation} $G$ and $E$ are residual U-Nets with width 32 and three levels. $E$ is trained with
+AdamW and a cosine schedule on pairs of uploads and playbacks (six random filter variants per training clip, 3000 steps in
+P1); $G$ is trained with Adam through the frozen $E$ (1500 steps in P1) on the perceptual loss of the run plus an L1 term,
+with a trust-region weight of 2.0 and a residual cap of 0.06. In P1, the round-0 pairs were collected once and shared by
+every later run, and only one round was used. E7 splits the generator steps into phases and anchors each phase with one
+real upload per training clip. E9 trains a new emulator of the channel \texttt{platform} $\circ\,\theta_A$.
+
+\paragraph{Clips and classes} Class B holds clips with spatial information of at least 109.3 or temporal information of
+at least 33.1, the 66th percentiles over the natural clips not in C; class C holds clips with a flat or dark fraction of
+at least 0.5. Sources at 50 or 60\,fps drop frames to 30\,fps, sources at 24 or 25\,fps are retimed frame for frame, and
+non-16:9 sources are centre-cropped. A source keeps the split it first received, so no source is in one class's training
+split and another's confirmation split. Table~\ref{tab:classes} gives the counts.
+
+\begin{table}[h]
+  \centering\small
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    Class & Train & Dev & Confirm & Report only & Total & Sources \\
+    \midrule
+    A: natural, low motion, moderate detail & 13 & 7 & 7 & 0 & 27 & 17 \\
+    B: natural, dense texture or high motion & 13 & 6 & 6 & 0 & 25 & 14 \\
+    C: natural, flat or dark & 0 & 0 & 0 & 1 & 1 & 1 \\
+    D: graphics, text, screen, animation & 12 & 6 & 6 & 0 & 24 & 17 \\
+    \bottomrule
+  \end{tabular}
+  \caption{P1 content classes and splits, frozen before any training.}
+  \label{tab:classes}
+\end{table}
+
+\paragraph{Notation} $X$ is the source, $\theta$ the parameters of the filter chain, $G$ the learned pre-compensation,
+$E$ the emulator and $Y$ the playback. Tier-only is the $\times2$ upload with no filter. The class-tuned sharpening-only
+$\theta$ is GP-BO with 15 trials over the unsharp amount and size on a class's training clips (class A: 1.06, $5\times5$;
+B: 0.85, $5\times5$; D: 1.05, $5\times5$). The P0 global sharpening-only $\theta$ is unsharp 0.89, $5\times5$. All gains
+are signed so that positive is better.
+
+\section{Detailed Results}\label{app:results}
+
+All tables: \texttt{sim:ugc\_strict} unless stated, mean [95\% bootstrap CI over clips]; bold intervals exclude zero.
+
+\begin{table}[h]
+  \centering\small
+  \begin{tabular}{lrr}
+    \toprule
+    Sampler & Final best, mean $\pm$ sd & Trial reaching 95\% of the final gain \\
+    \midrule
+    GP-BO & 43.79 $\pm$ 0.02 & 17.4 $\pm$ 8.0 \\
+    TPE & 43.43 $\pm$ 0.35 & 16.2 $\pm$ 5.5 \\
+    CMA-ES & 40.71 $\pm$ 3.82 & 22.4 $\pm$ 6.6 \\
+    random & 42.82 $\pm$ 0.51 & 15.6 $\pm$ 10.3 \\
+    \bottomrule
+  \end{tabular}
+  \caption{E1: samplers on \texttt{ugc\_strict}, composite, 40 trials, two training clips, five seeds. Naive upload: 29.45.}
+  \label{tab:e1}
+\end{table}
+
+\begin{table}[h]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrr}
+    \toprule
+    Class & Configuration & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    A (20) & P0 global sharpening-only $\theta$ & +0.08 [$-$0.74, +0.72] & \pos{+0.0024} [+0.0011, +0.0040] & \pos{+0.39} [+0.28, +0.50] \\
+    A (20) & class-tuned sharpening-only $\theta$ & +0.06 [$-$1.03, +0.97] & \pos{+0.0040} [+0.0020, +0.0061] & \pos{+0.58} [+0.43, +0.76] \\
+    B (19) & P0 global sharpening-only $\theta$ & \pos{$-$2.19} [$-$3.27, $-$1.14] & $-$0.0005 [$-$0.0016, +0.0005] & \pos{+0.32} [+0.25, +0.39] \\
+    B (19) & class-tuned sharpening-only $\theta$ & \pos{$-$2.05} [$-$3.09, $-$1.02] & $-$0.0002 [$-$0.0015, +0.0009] & \pos{+0.32} [+0.25, +0.40] \\
+    D (18) & P0 global sharpening-only $\theta$ & +1.08 [$-$0.39, +2.69] & +0.0018 [$-$0.0001, +0.0034] & \pos{+0.42} [+0.27, +0.58] \\
+    D (18) & class-tuned sharpening-only $\theta$ & +0.76 [$-$1.06, +2.44] & \pos{+0.0030} [+0.0002, +0.0056] & \pos{+0.50} [+0.33, +0.68] \\
+    \bottomrule
+  \end{tabular}
+  \caption{E20: baselines per class against \tier{} on the training and development clips.}
+  \label{tab:e20}
+\end{table}
+
+\begin{table}[h]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrr}
+    \toprule
+    Class & $G$ (3 seeds) & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    A (7) & global & \pos{$-$4.28} [$-$5.21, $-$3.24] & \pos{$-$0.0072} [$-$0.0138, $-$0.0005] & +0.10 [$-$0.56, +0.84] \\
+    A (7) & specialist A & \pos{$-$7.77} [$-$8.88, $-$6.50] & \pos{$-$0.0452} [$-$0.0541, $-$0.0367] & $-$0.37 [$-$1.09, +0.42] \\
+    A (7) & specialist B & \pos{$-$2.96} [$-$3.93, $-$2.05] & \pos{$-$0.0087} [$-$0.0157, $-$0.0016] & \pos{$-$0.81} [$-$1.34, $-$0.25] \\
+    B (6) & global & \pos{$-$2.87} [$-$4.64, $-$1.24] & $-$0.0002 [$-$0.0092, +0.0090] & \pos{+0.11} [+0.05, +0.16] \\
+    B (6) & specialist B & $-$1.83 [$-$3.57, +0.01] & $-$0.0027 [$-$0.0096, +0.0039] & \pos{$-$0.14} [$-$0.18, $-$0.11] \\
+    D (6) & global & \pos{$-$5.20} [$-$7.45, $-$3.12] & \pos{$-$0.0844} [$-$0.1378, $-$0.0339] & \pos{$-$4.30} [$-$8.74, $-$0.54] \\
+    \bottomrule
+  \end{tabular}
+  \caption{E22: learned $G$ minus the class-tuned sharpening-only $\theta$ on the development clips. Every $G$ lowers
+  \ssim{} in every class and every seed.}
+  \label{tab:e22}
+\end{table}
+
+\begin{table}[h]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrr}
+    \toprule
+    Clips & Configuration & composite & \ssim{} & DISTS \\
+    \midrule
+    A dev (7) & E7a $-$ P1 $G$ (paired) & $-$0.84 [$-$2.05, +0.31] & \pos{+3.44} [+2.64, +4.18] & \pos{+0.0120} [+0.0078, +0.0159] \\
+    A dev (7) & E7b $-$ P1 $G$ (paired) & \pos{$-$1.35} [$-$2.44, $-$0.37] & \pos{+2.15} [+1.51, +2.81] & $-$0.0023 [$-$0.0046, +0.0006] \\
+    A dev (7) & E9 $-$ E7a (paired) & \pos{+1.99} [+1.30, +2.72] & \pos{$-$1.39} [$-$1.98, $-$0.81] & $-$0.0034 [$-$0.0086, +0.0020] \\
+    A train (13) & P1 $G$ $-$ $\theta$ & \pos{$-$2.16} [$-$4.07, $-$0.51] & \pos{$-$6.21} [$-$8.08, $-$4.56] & \pos{$-$0.0089} [$-$0.0150, $-$0.0028] \\
+    A train (13) & E7a $-$ $\theta$ & \pos{$-$2.27} [$-$3.43, $-$1.09] & \pos{$-$1.96} [$-$3.13, $-$0.52] & $-$0.0003 [$-$0.0032, +0.0027] \\
+    A train (13) & E9 $-$ $\theta$ & $-$0.31 [$-$1.42, +0.79] & \pos{$-$3.95} [$-$4.97, $-$3.04] & +0.0000 [$-$0.0031, +0.0034] \\
+    \bottomrule
+  \end{tabular}
+  \caption{E7 and E9: paired comparisons on the class A development clips, and the learned $G$ against $\theta$ on its own
+  training clips.}
+  \label{tab:e7full}
+\end{table}
+
+\begin{table}[h]
+  \centering\footnotesize\setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lllrrr}
+    \toprule
+    Target & Class & Configuration & \ssim{} & DISTS & XPSNR \\
+    \midrule
+    \texttt{ugc\_av1} & A (14) & $\theta$ tuned on \texttt{ugc\_strict} & $-$2.43 [$-$6.32, +0.07] & $-$0.0008 [$-$0.0058, +0.0024] & +0.20 [$-$0.00, +0.35] \\
+    \texttt{ugc\_av1} & A (14) & $\theta$ tuned on \texttt{ugc\_av1} & $-$3.18 [$-$7.96, +0.15] & $-$0.0026 [$-$0.0087, +0.0017] & +0.15 [$-$0.09, +0.33] \\
+    \texttt{ugc\_av1} & B (12) & $\theta$ tuned on \texttt{ugc\_strict} & \pos{$-$4.32} [$-$6.61, $-$2.08] & $-$0.0029 [$-$0.0065, +0.0003] & +0.04 [$-$0.12, +0.21] \\
+    \texttt{ugc\_av1} & D (12) & $\theta$ tuned on \texttt{ugc\_strict} & $-$1.87 [$-$5.05, +1.02] & \pos{$-$0.0045} [$-$0.0106, $-$0.0000] & \pos{+0.30} [+0.07, +0.54] \\
+    \texttt{ugc\_strict} & A (14) & $\theta$ tuned on \texttt{ugc\_strict} & +0.08 [$-$0.52, +0.63] & \pos{+0.0017} [+0.0005, +0.0028] & \pos{+0.36} [+0.30, +0.43] \\
+    \texttt{ugc\_strict} & A (14) & $\theta$ tuned on \texttt{ugc\_av1} & +0.04 [$-$0.45, +0.49] & +0.0010 [$-$0.0003, +0.0022] & \pos{+0.37} [+0.30, +0.43] \\
+    \texttt{ugc\_strict} & A (14) & P0 full $\theta$, native & \pos{$-$5.37} [$-$6.34, $-$4.54] & \pos{$-$0.0022} [$-$0.0042, $-$0.0005] & \pos{$-$4.64} [$-$5.91, $-$3.30] \\
+    \texttt{ugc\_strict} & D (12) & P0 full $\theta$, native & \pos{$-$10.49} [$-$16.95, $-$4.48] & \pos{$-$0.0119} [$-$0.0262, $-$0.0004] & \pos{$-$7.32} [$-$11.74, $-$3.74] \\
+    \bottomrule
+  \end{tabular}
+  \caption{E14 (exploratory): sharpening and P0's full $\theta$ moved between platforms, gain over the target platform's
+  \tier{} on each class's development and confirmation clips. Class $\theta$ on \texttt{ugc\_av1}: A 2.00, $3\times3$;
+  B 0.68, $5\times5$; D 0.85, $5\times5$.}
+  \label{tab:e14}
+\end{table}
+
+\begin{table}[h]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{llrrrr}
+    \toprule
+    Class & Configuration & \ssim{} & XPSNR & Upload kbps & Served as uploaded \\
+    \midrule
+    A (7) & $\times2$ + mild unsharp, CRF 10 & \pos{+0.37} [+0.00, +0.67] & \pos{+0.29} [+0.20, +0.40] & 82,750 & 0/7 \\
+    A (7) & $\times1$ at 1900\,kbps & $-$6.44 [$-$21.71, +4.18] & $-$0.31 [$-$1.44, +0.56] & 1,654 & 6/7 \\
+    A (7) & $\times1$ at 2500\,kbps & \pos{$-$18.75} [$-$28.83, $-$10.87] & \pos{$-$1.72} [$-$2.46, $-$1.03] & 2,259 & 0/7 \\
+    A (7) & GP-BO best, seed 0 & $-$0.27 [$-$1.11, +0.52] & \pos{+0.39} [+0.29, +0.50] & 94,551 & 0/7 \\
+    B (6) & $\times1$ at 1900\,kbps & \pos{$-$26.33} [$-$36.51, $-$15.93] & \pos{$-$2.21} [$-$3.16, $-$1.19] & 2,020 & 2/6 \\
+    B (6) & $\times1$ at 2500\,kbps & \pos{$-$29.09} [$-$33.58, $-$24.76] & \pos{$-$2.29} [$-$2.90, $-$1.64] & 2,677 & 0/6 \\
+    \bottomrule
+  \end{tabular}
+  \caption{E12 on \texttt{ugc\_passthrough}: configurations against \tier{} on the development clips, with the median
+  upload bitrate and the number of clips served unchanged.}
+  \label{tab:e12}
+\end{table}
+
+\begin{table}[h]
+  \centering\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lllrr}
+    \toprule
+    Platform & Class & Recipe & Truth (mean \ssim{} / XPSNR) & Clips for $\leq$10\% error (random / hard-half) \\
+    \midrule
+    \texttt{ugc\_strict} & A & mild unsharp & on (+0.44 / +0.28) & 8 / 6 \\
+    \texttt{ugc\_strict} & B & mild unsharp & off ($-$1.22 / +0.25) & 3 / 2 \\
+    \texttt{ugc\_strict} & D & mild unsharp & on (+1.33 / +0.37) & 6 / 6 \\
+    \texttt{ugc\_av1} & A & mild unsharp & off ($-$0.61 / +0.20) & $>$16 / 16 \\
+    \texttt{ugc\_av1} & A & default unsharp & off ($-$1.27 / +0.31) & 16 / 10 \\
+    \texttt{ugc\_av1} & B & mild unsharp & off ($-$1.63 / +0.19) & 16 / 16 \\
+    \texttt{ugc\_av1} & D & mild unsharp & on (+0.78 / +0.31) & 16 / 8 \\
+    \bottomrule
+  \end{tabular}
+  \caption{E10: the decision on all clips of a class and the number of validation clips needed for at most 10\% decision
+  error, over 10,000 subsets per size.}
+  \label{tab:e10}
+\end{table}
+
+\end{document}

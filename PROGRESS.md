@@ -1,8 +1,8 @@
 # Progress
 
 Status as of 2026-10. The direction is in [`idea.md`](idea.md). The prior-work and license notes
-are in [`docs/related-work.md`](docs/related-work.md). The full result tables are in the
-[README](README.md#results-simulated-platforms-3-s-720p-clips-rtx-4060--6-cores).
+are in [`docs/related-work.md`](docs/related-work.md). The results up to E24 are written up in the
+interim report, [`report/Report.pdf`](report/Report.pdf).
 
 ## 1. What has been done
 
