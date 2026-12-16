@@ -58,7 +58,6 @@ limitations section of the report.
 | `PROGRESS.md` | Every result table with its commands, verdicts and the experiment backlog |
 | `idea.md` | The project idea and how its direction changed |
 | `report/Report.pdf`, `report/Report.tex` | The report and its source |
-| `report/AI_Usage_Record.md` | Record of AI tool use |
 | `data/`, `runs/` | Generated clips and experiment outputs (git-ignored) |
 
 ## Setup
