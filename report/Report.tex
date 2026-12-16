@@ -107,7 +107,7 @@ rendition.
 
 \paragraph{Training through a non-differentiable channel} SelfC \citep{tian2021selfc} trains with a neural surrogate of
 H.264 and H.265 and uses the real codec at test time, which is what our emulator $E$ does. SCALED
-\citep{pesnel2026scaled} runs the real codec in the forward pass and uses a surrogate only for the gradient, in the
+\citep{pesnel2025scaled} runs the real codec in the forward pass and uses a surrogate only for the gradient, in the
 spirit of straight-through estimators \citep{bengio2013ste}; our real-anchored estimator in Section~\ref{sec:e7} is a
 variant of this idea. Optimising against a learned model drives the input to regions where the model is wrong, a failure
 that offline model-based optimisation addresses with conservative models \citep{trabucco2021coms} and trust regions
