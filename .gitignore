@@ -14,3 +14,10 @@ runs/
 *.y4m
 *.webm
 !docs/**/*.png
+
+# LaTeX build files of the report
+report/*.aux
+report/*.log
+report/*.bbl
+report/*.blg
+report/*.out
