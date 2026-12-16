@@ -68,8 +68,9 @@ Uploading the best possible master is therefore not the same as delivering the b
 denoising, tight rate caps and low-pass filtering remove texture and cause blocking and banding, whatever the quality of
 the upload.
 
-Learned pre-processing in front of a standard codec is well established, and deployed systems report bitrate savings of
-10 to 45\% \citep{bourtsoulatze2020precoding,chadha2021dpp,ma2023rpp}. All of this work runs on the encoder side, with
+Learned pre-processing in front of a standard codec is well established. Such systems report average bitrate savings of
+11 to 16\% \citep{chadha2021dpp,ma2023rpp}, and up to 52\% for FHD and UHD content in one study
+\citep{bourtsoulatze2020precoding}. All of this work runs on the encoder side, with
 a known codec and known settings. The uploader is in a different position. The channel is a black box that cannot be
 differentiated through, it changes its own behaviour with the upload, and every evaluation is a real upload that costs
 minutes to hours. Creators know one lever, uploading at 1440p or 4K to be given a better codec, but this ``tier trick'' is
@@ -119,7 +120,7 @@ exploitable as a training target \citep{fingscheidt2026vmafneg}. Optimising any 
 kind of failure \citep{manheim2018goodhart}, which is why we always judge with metrics that were not optimised.
 
 \paragraph{Closed loops against real platforms} Robust steganography adapts images to social networks by uploading them
-repeatedly until recompression stops changing them \citep{zhao2019tcm}; this is the methodological precedent for a real
+repeatedly until recompression stops changing them \citep{zhao2019tcm,zhang2022tcm}; this is the methodological precedent for a real
 platform loop. Platforms describe parts of their pipelines, for example how the encode family is chosen per video by its
 expected benefit \citep{meta2021encode}, but not the rules an uploader would need. We found no published system that
 optimises pre-compensation from the uploader's side against the whole adaptive pipeline with a small upload budget.
@@ -168,7 +169,7 @@ is then validated on the black box itself. Optional later rounds add $G$'s own r
 Every playback is rescaled to the source resolution and compared with the source. The optimised objective is
 $\text{composite} = \text{VMAF NEG} - 40\cdot\text{LPIPS} - 2\cdot\text{CAMBI}$ \citep{li2016vmaf,zhang2018lpips,tandon2021cambi},
 where VMAF NEG is the variant meant to resist enhancement. Three metrics are never optimised and serve as judges:
-\ssim{} \citep{sneyers2022ssimulacra2}, DISTS \citep{ding2022dists} and luma XPSNR \citep{helmrich2020xpsnr}. \ssim{}
+\ssim{} \citep{sneyers2022ssimulacra2}, DISTS \citep{ding2022dists} and luma XPSNR \citep{helmrich2020xpsnrstudy,helmrich2020xpsnr}. \ssim{}
 and DISTS are computed on every third frame. Throughout the report a gain is signed so that a positive value is better,
 also for LPIPS and DISTS, where lower raw values are better. A gain counts only if the judges agree with it.
 
@@ -180,7 +181,7 @@ test, the amendment was committed before the run. In P0, a configuration beats a
 exceeds both standard deviations over seeds, and a filter gain over \tier{} is confirmed only if it keeps its sign on at
 least two of the three judges. From P1 on, all comparisons are paired by clip, a clip's value is the mean over the seeds
 of a learned $G$, and 95\% confidence intervals come from a percentile bootstrap over clips with 10,000 resamples
-\citep{efron1993bootstrap}.
+\citep{efron1979bootstrap,efron1993bootstrap}.
 
 The confirmatory hypothesis of P1, H1, states that on class A the learned $G$ beats the class-tuned sharpening-only
 $\theta$. It is confirmed only if, on the seven confirmation clips, at least two judges have an interval above zero, the
